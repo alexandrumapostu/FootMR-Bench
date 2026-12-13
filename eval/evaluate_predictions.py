@@ -1,32 +1,24 @@
-"""Standalone, generic scoring: given a predictions file and a dataset split,
-compute every retrieval metric used in this project (R@1/R@5/R@10, MRR, mAP,
-nDCG@10, AUC) - with no dependency on this repo's models, rankers, or GPU
-code. This is the "if you have predictions for the test queries and the GT
-list, get the metrics out of it" path - for scoring a method that was never
-run through src/baselines.py at all (a different codebase, another paper's
-model, a held-out submission, etc.).
+"""Score a predictions file against a dataset split.
 
-Predictions file format: JSON Lines, one object per query:
+Computes R@1/R@5/R@10, MRR, mAP, nDCG@10 and AUC without loading any model,
+so it can score methods from other codebases.
+
+Predictions file: JSON Lines, one object per query:
     {"query_id": "q000001", "ranked_event_ids": ["e003", "e001", "e000", ...]}
-`ranked_event_ids` must be a permutation of that query's match's candidate
-event_ids (dataset/<split>/events.jsonl, filtered to the same match_id),
-sorted by predicted relevance, most relevant first - the same contract every
-rank_fn in src/baselines.py already follows.
+`ranked_event_ids` must be a permutation of the candidate event_ids of the
+query's match (dataset/<split>/events.jsonl), most relevant first.
 
-The input is validated strictly and the script exits with an error if:
-  - a query_id appears more than once, or is not in the chosen split;
-  - a ranking repeats an event_id, contains an event_id that is not a
-    candidate of the query's match, or omits any of the match's candidates;
-  - a query of the (filtered) split has no prediction. Pass --allow-missing
-    to score such queries with the worst possible ranking (every relevant
-    event ranked last) instead; they stay in the average and are never dropped.
+The script exits with an error if:
+  - a query_id is repeated or not in the split;
+  - a ranking repeats an event_id, includes a non-candidate, or omits a candidate;
+  - a query of the (filtered) split has no prediction. With --allow-missing,
+    such queries get the worst possible ranking and still count in the average.
 
 Usage:
     python eval/evaluate_predictions.py --predictions my_predictions.jsonl --split test
 
-To produce a predictions file from this repo's own rankers (e.g. to sanity-check
-this script against scripts/run_video_baselines.py's own numbers, which should
-match exactly), use run_video_baselines.py --save-predictions-dir <dir>.
+To write predictions from this repo's rankers, use
+scripts/run_video_baselines.py --save-predictions-dir <dir>.
 """
 import argparse
 import json
@@ -64,8 +56,7 @@ def load_predictions(path: str) -> tuple[dict[str, list[str]], list[str]]:
 
 def validate_predictions(preds: dict[str, list[str]], all_queries: list[dict],
                           candidates_by_match: dict[str, set[str]]) -> list[str]:
-    """Every predicted query must exist in the split and rank each of its match's
-    candidates exactly once. Returns a list of error messages (empty = valid)."""
+    """Check each prediction ranks its match's candidates once. Returns error messages."""
     query_by_id = {q["query_id"]: q for q in all_queries}
     errors = []
     for qid, ranked in preds.items():
@@ -85,7 +76,7 @@ def validate_predictions(preds: dict[str, list[str]], all_queries: list[dict],
 
 
 def worst_case_ranking(q: dict, candidates_by_match: dict[str, set[str]]) -> list[str]:
-    """Every non-relevant candidate first, every relevant one last: the lowest score on every metric."""
+    """Non-relevant candidates first, relevant ones last (lowest possible score)."""
     rel = set(q["relevant"])
     cands = sorted(candidates_by_match[q["match_id"]])
     return [e for e in cands if e not in rel] + [e for e in cands if e in rel]
@@ -96,14 +87,13 @@ def main():
     parser.add_argument("--predictions", required=True,
                          help="JSONL file: one {'query_id', 'ranked_event_ids'} object per line.")
     parser.add_argument("--split", default="test", choices=["train", "valid", "test"],
-                         help="Which split's queries.jsonl supplies the ground truth (relevant event_ids).")
+                         help="Split whose queries.jsonl gives the ground truth.")
     parser.add_argument("--train-only-templates", action="store_true",
                          help="Score only queries whose template_id was seen in training.")
     parser.add_argument("--unseen-only-templates", action="store_true",
                          help="Score only queries whose template_id was held out of training.")
     parser.add_argument("--allow-missing", action="store_true",
-                         help="Score queries without a prediction with the worst possible ranking instead "
-                              "of failing. They still count in the average, so a partial file scores lower.")
+                         help="Give queries without a prediction the worst ranking instead of failing.")
     parser.add_argument("--output", default=None, help="Optional path to also write the metrics as JSON.")
     args = parser.parse_args()
 

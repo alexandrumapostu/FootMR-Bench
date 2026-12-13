@@ -1,43 +1,26 @@
 """Generate retrieval queries with exact relevance sets from the event collections.
 
-Templates are restricted to what a fan would plausibly type when looking for
-a highlight, not systematic enumeration (no "6th foul by Burnley"). Per game,
-per salient label (+ the "Card" superlabel merging yellow/red/second-yellow):
+Reads data/processed/events/ and writes data/processed/queries.jsonl and
+data/processed/template_legend.json. Per game and per salient label (plus a
+"Card" label merging all card types), templates cover:
 
-  - first/last {event} in the first half   ("the last X before halftime")
-  - first/last {event} in the second half  ("the first X after halftime")
-  - first/last {event} by the home/away team
-  - every {event} [in a half] [by a team]  (multi-answer, kept from before)
+  - first/last {event} in each half, or by each team
+  - every {event} in the match, in a half, by a team (multi-answer)
+  - {event} before/after match minute 15, 30, 45, 60, 75
+  - {event} before a goal or a red card, with team and ordinal added when
+    needed to make the anchor unambiguous
+  - player queries ("the goal by X", "the yellow card X received") for labels
+    with an extracted `player`, with first/last/every variants when a player
+    has 2+ such events
 
-Plus two relational families anchored on the two moments fans actually
-reference other events against:
+Relevance comes from filtering the event list, so it is exact.
 
-  - "{event} before the goal" / "...before {team}'s goal" /
-    "...before {team}'s {ordinal} goal" (disambiguated by how many goals
-    exist in the match / for that team)
-  - "{event} before the red card" / "...before {team}'s red card"
-    (red-type cards — Red card or a second yellow — are rare enough that
-    this is almost always unambiguous)
-
-Plus player-attributed queries for the labels build_event_collection.py can
-name an actor for (Goal, Foul, Direct free-kick, Yellow/Red/second-yellow
-card), using the `player` field it extracts from caption text:
-
-  - "the goal by Messi" / "the free kick by Messi" / "the foul by Ramos"
-  - "the yellow card Ramos received" / "...red card..." (only these two read
-    naturally the other way round)
-  - first/last/every variants when a player has 2+ such events in a match
-
-Relevance is computed by filtering/nearest-preceding-event, so it is correct
-by construction.
-
-Stage 2 (optional, --rephrase): send each query's constraints + caption context
-to a local Ollama model, which writes a natural paraphrase into `text_llm`.
-The LLM never changes `relevant` — only wording.
+Optional --rephrase adds an LLM paraphrase (`text_llm`) via a local Ollama
+model. It only changes wording, never `relevant`.
 
 Usage:
-    python scripts/generate_queries.py
-    python scripts/generate_queries.py --rephrase --ollama-model qwen2.5:7b
+    python pipeline/generate_queries.py
+    python pipeline/generate_queries.py --rephrase --ollama-model llama3.1:8b
 """
 
 import argparse
@@ -51,9 +34,8 @@ EVENTS_DIR = PROJECT_ROOT / "data" / "processed" / "events"
 OUT_PATH = PROJECT_ROOT / "data" / "processed" / "queries.jsonl"
 LEGEND_PATH = PROJECT_ROOT / "data" / "processed" / "template_legend.json"
 
-# Labels worth asking about. Filler labels (Ball out of play, Throw-in,
-# Clearance, Kick-off, Indirect free-kick) are dropped in build_event_collection.py
-# and never reach this file. Keep in sync with build_event_collection.SALIENT_LABELS.
+# Label -> noun used in query text. Filler labels are already dropped in
+# build_event_collection.py. Keep in sync with build_event_collection.SALIENT_LABELS.
 SALIENT_LABELS = {
     "Goal": "goal",
     "Penalty": "penalty",
@@ -69,15 +51,12 @@ SALIENT_LABELS = {
     "Foul": "foul",
 }
 
-# "Card" is a synthetic label merging the three card types: a fan asks about
-# "the first booking of the match", not "the first yellow-card-or-red-card".
+# "Card" merges the three card types ("the first card of the match").
 CARD_LABELS = {"Yellow card", "Red card", "Yellow->red card"}
 RED_CARD_LABELS = {"Red card", "Yellow->red card"}
 
-# Labels build_event_collection.py attaches a `player` name to (see its
-# PLAYER_LABELS / extract_player). "the goal by Messi" / "the free kick by
-# Messi" / "the foul by Ramos" use "by"; cards read more naturally the other
-# way round: "the yellow card X received".
+# Labels with a `player` (see build_event_collection.PLAYER_LABELS). Goals, fouls
+# and free kicks use "by X"; cards use "the yellow card X received".
 PLAYER_BY_STYLE = {"Goal": "goal", "Foul": "foul", "Direct free-kick": "free kick"}
 PLAYER_RECEIVED_STYLE = {"Yellow card": "yellow card", "Red card": "red card",
                          "Yellow->red card": "second yellow card"}
@@ -85,13 +64,12 @@ PLAYER_RECEIVED_STYLE = {"Yellow card": "yellow card", "Red card": "red card",
 ORDINAL_WORDS = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth"}
 HALF_WORD = {1: "first", 2: "second"}
 
-# Absolute match-minute markers "before/after minute X" queries anchor on
-# (displayed-minute convention: half 2 continues from 45, not from 0).
+# Minute marks for "before/after minute X" queries (displayed minutes: the
+# second half starts at 45).
 MINUTE_MARKERS = (15, 30, 45, 60, 75)
 
-# Structural shape of each query, independent of which label/team/player it
-# names — the axis a train/test template-holdout split slices on (see
-# HELDOUT_TEMPLATES below).
+# Query shape, independent of label/team/player. Written to template_legend.json
+# and used for the template holdout (HELDOUT_TEMPLATES).
 TEMPLATE_LEGEND = {
     "player_single": "the {event} by {player} / the {event} {player} received "
                      "— the player's only such event in the match",
@@ -118,17 +96,10 @@ TEMPLATE_LEGEND = {
     "every_event_after_minute": "every {event} after match minute {minute} (multi-answer)",
 }
 
-# Templates never shown during training (match-level split == "train"); they
-# only appear in valid/test, so eval measures generalization to unseen query
-# *shapes*, not just unseen matches (2026-08-20 meeting: keep 2 of the 4 new
-# minute-anchored templates in train so the model has SOME exposure to
-# "before/after minute" phrasing; hold out the other 2 as the genuinely new
-# shapes, plus 3 low-volume templates whose pattern is already covered by an
-# in-train sibling — player_first/player_last (225 queries each; same
-# "first/last within a group" shape as half_first/half_last and
-# team_first/team_last, just grouped by player instead) and before_red_card
-# (44 queries, too rare to teach the shape from anyway). Together these 3 are
-# <1% of all queries, so excluding them from train costs ~nothing.
+# Templates excluded from train and kept in valid/test, to test generalization
+# to unseen query shapes. Two of the four minute templates are held out (the
+# other two stay in train). player_first/player_last and before_red_card are
+# small (<1% of queries together) and have a similar template in train.
 HELDOUT_TEMPLATES = {
     "after_minute", "every_event_before_minute",
     "player_first", "player_last", "before_red_card",
@@ -154,7 +125,7 @@ def noun_for(label: str) -> str:
 
 
 def caption_context(events: list[dict], relevant: list[str]) -> str | None:
-    """Human commentary of the relevant events (for the LLM pass), if any."""
+    """Captions of the relevant events joined with " | ", or None."""
     texts = [e["caption"]["text"] for e in events
              if e["event_id"] in relevant and e.get("caption")]
     return " | ".join(texts) if texts else None
@@ -173,7 +144,7 @@ def generate_for_game(game_file: Path, max_hits: int) -> list[dict]:
             return
         ids = [e["event_id"] for e in relevant]
         key = frozenset(ids)
-        if key in seen_hit_sets:  # most natural phrasing wins (emitted first)
+        if key in seen_hit_sets:  # first phrasing emitted for a hit set wins
             return
         seen_hit_sets.add(key)
         queries.append({
@@ -189,10 +160,8 @@ def generate_for_game(game_file: Path, max_hits: int) -> list[dict]:
         })
 
     # --- player-attributed: "the goal by Messi", "the yellow card Ramos received" ---
-    # Emitted first: when a named-player query and a generic structural query
-    # (e.g. "the last red card of the match") would resolve to the same event,
-    # the named one is strictly more specific/natural, so it should claim the
-    # hit-set and the generic phrasing should be the one skipped by dedup.
+    # Emitted first so that, on a duplicate hit set, the player query is kept
+    # over the generic one.
     for label, noun in {**PLAYER_BY_STYLE, **PLAYER_RECEIVED_STYLE}.items():
         pool = label_pool(events, label)
         by_player: dict[str, list[dict]] = defaultdict(list)
@@ -263,7 +232,7 @@ def generate_for_game(game_file: Path, max_hits: int) -> list[dict]:
         if len(pool) > 1:
             emit(f"every {noun}", pool, {"label": label}, "label_every")
 
-        # --- minute-anchored: "{event} before/after minute X" (Vali's addition) ---
+        # --- minute-anchored: "{event} before/after minute X" ---
         for minute in MINUTE_MARKERS:
             before = [e for e in pool if absolute_minute(e["half"], e["t"]) < minute]
             after = [e for e in pool if absolute_minute(e["half"], e["t"]) >= minute]
@@ -360,8 +329,8 @@ def main() -> None:
     parser.add_argument("--max-hits", type=int, default=6,
                         help="drop queries with more relevant events than this")
     parser.add_argument("--rephrase", action="store_true",
-                        help="add LLM paraphrase (text_llm) via a local Ollama server")
-    parser.add_argument("--ollama-model", default="qwen2.5:7b")
+                        help="add an LLM paraphrase (text_llm) using a local Ollama server")
+    parser.add_argument("--ollama-model", default="llama3.1:8b")
     parser.add_argument("--ollama-url", default="http://localhost:11434")
     args = parser.parse_args()
 

@@ -32,7 +32,7 @@ def _cosine_rank(query_vec: np.ndarray, event_vecs: np.ndarray, event_ids: list[
 
 
 def tfidf_ranker(events_by_match: dict[str, list[dict]], queries: list[dict]):
-    """Lexical text-only baseline, predates having the videos - kept for reference."""
+    """TF-IDF text-only baseline."""
     from sklearn.feature_extraction.text import TfidfVectorizer
 
     all_events = [e for evs in events_by_match.values() for e in evs]
@@ -54,7 +54,7 @@ def tfidf_ranker(events_by_match: dict[str, list[dict]], queries: list[dict]):
 
 def sbert_ranker(events_by_match: dict[str, list[dict]], queries: list[dict],
                   model_name: str = "all-MiniLM-L6-v2"):
-    """Text-only embedding baseline, predates having the videos - kept for reference."""
+    """Sentence-BERT text-only baseline."""
     from sentence_transformers import SentenceTransformer
 
     model = SentenceTransformer(model_name)
@@ -79,7 +79,7 @@ def _pick_device(device: str | None) -> str:
 
 def _embed_events_cached(events_by_match: dict[str, list[dict]], model_key: str, embed_fn, label: str,
                           progress: bool) -> dict[str, tuple[list[str], np.ndarray]]:
-    """Embed every event once; reuse cache/embeddings/<model_key>/... across runs."""
+    """Embed each event once, cached under cache/embeddings/<model_key>/."""
     total = sum(len(evs) for evs in events_by_match.values())
     done = 0
     result = {}
@@ -98,9 +98,9 @@ def _embed_events_cached(events_by_match: dict[str, list[dict]], model_key: str,
 def _frame_pool_ranker_from_model(events_by_match: dict[str, list[dict]], queries: list[dict],
                                    model, processor, model_key: str, label: str,
                                    num_frames: int, device: str, progress: bool):
-    """Shared core of the CLIP-style rankers, given an already-loaded model +
-    processor (either a plain HF checkpoint, or a LoRA-adapted one - see
-    lora_ranker). `model_key` controls the embedding cache path.
+    """Core of the CLIP-style rankers for a loaded (pretrained or LoRA) model.
+
+    `model_key` sets the embedding cache path.
     """
 
     @torch.no_grad()
@@ -138,14 +138,10 @@ def _frame_pool_ranker(events_by_match: dict[str, list[dict]], queries: list[dic
                         model_cls, processor_cls, model_name: str,
                         num_frames: int, device: str | None, progress: bool,
                         cache_variant: str | None = None):
-    """CLIP-style ranker: encode num_frames per event independently with the
-    image tower and mean-pool into one event vector ("Clip for Clip"); encode
-    the query with the same model's text tower. Works for any HF model whose
-    get_image_features/get_text_features return .pooler_output (CLIP, SigLIP).
+    """Encode num_frames per event with the image tower and mean-pool them.
 
-    `cache_variant`, when set, isolates the on-disk embedding cache under its
-    own key (e.g. for ablations with a different window/frame count) so it
-    can never collide with or overwrite the default cache for `model_name`.
+    Works for HF models whose feature methods return .pooler_output (CLIP,
+    SigLIP). `cache_variant` gives ablations their own embedding cache key.
     """
     device = _pick_device(device)
     model = model_cls.from_pretrained(model_name).to(device).eval()
@@ -171,10 +167,9 @@ def clip4clip_latefusion_ranker(events_by_match: dict[str, list[dict]], queries:
                                  num_frames: int = 8, agg: str = "max",
                                  device: str | None = None, progress: bool = True,
                                  cache_variant: str | None = None):
-    """Like clip4clip_ranker, but never pools frame embeddings into one vector.
-    Each frame is compared to the query independently (N similarities), then
-    the scores themselves are aggregated (agg="max" or "mean") - "late fusion"
-    vs. clip4clip's "early fusion" (pool embeddings, then compare once).
+    """Late-fusion CLIP4Clip: score each frame against the query, then aggregate.
+
+    agg is "max" or "mean"; clip4clip_ranker pools embeddings before scoring.
     """
     import torch
     from transformers import CLIPModel, CLIPProcessor
@@ -191,7 +186,7 @@ def clip4clip_latefusion_ranker(events_by_match: dict[str, list[dict]], queries:
         inputs = processor(images=frames, return_tensors="pt").to(device)
         feats = model.get_image_features(**inputs).pooler_output
         feats = feats / feats.norm(dim=-1, keepdim=True)
-        return feats.cpu().numpy().astype("float32")  # (num_frames, dim) - not pooled
+        return feats.cpu().numpy().astype("float32")  # (num_frames, dim), not pooled
 
     event_vecs_by_match = _embed_events_cached(
         events_by_match, model_key, embed_event, model_name.split("/")[-1] + " (late fusion)", progress)
@@ -233,10 +228,9 @@ def siglip_ranker(events_by_match: dict[str, list[dict]], queries: list[dict],
 def _xclip_ranker_from_model(events_by_match: dict[str, list[dict]], queries: list[dict],
                               model, processor, model_key: str, label: str,
                               num_frames: int, device: str, progress: bool):
-    """Shared core for X-CLIP-family rankers, given an already-loaded model +
-    processor (pretrained or LoRA-adapted). X-CLIP encodes all num_frames of a
-    clip together in one native video-tower pass (temporal attention across
-    frames), unlike clip4clip/SigLIP's independent-frame mean-pooling.
+    """Core of the X-CLIP rankers for a loaded (pretrained or LoRA) model.
+
+    X-CLIP encodes all frames together with temporal attention.
     """
 
     @torch.no_grad()
@@ -281,10 +275,8 @@ def xclip_ranker(events_by_match: dict[str, list[dict]], queries: list[dict],
                                      model_name.replace("/", "__"), "xclip", num_frames, device, progress)
 
 
-# family -> (default base checkpoint, "frame_pool" | "video_native") - the exact
-# model/processor classes are resolved explicitly below, never via Auto* classes,
-# so the loaded architecture is guaranteed identical to what scripts/train_lora.py
-# trained the adapter on (Auto* class resolution isn't guaranteed to match).
+# family -> (default base checkpoint, "frame_pool" | "video_native").
+# Classes are picked explicitly (not Auto*) to match scripts/train_lora.py.
 LORA_FAMILIES = {
     "clip4clip": ("openai/clip-vit-base-patch32", "frame_pool"),
     "clip4clip-large": ("openai/clip-vit-large-patch14", "frame_pool"),
@@ -298,11 +290,9 @@ def lora_ranker(events_by_match: dict[str, list[dict]], queries: list[dict],
                  family: str, adapter_dir: str, base_model_name: str | None = None,
                  num_frames: int = 8, device: str | None = None, progress: bool = True,
                  cache_variant: str | None = None):
-    """Loads a LoRA adapter trained by scripts/train_lora.py on top of its
-    frozen base checkpoint, merges it in, and reuses the matching pretrained
-    ranker's eval core (frame-pool for clip4clip/SigLIP, native video-tower
-    for X-CLIP) so results land in the same embedding-cache shape and are
-    directly comparable to the pretrained-baseline rows.
+    """Load a LoRA adapter from scripts/train_lora.py, merge it, and rank.
+
+    Reuses the pretrained ranker cores, so results match the baseline rows' format.
     """
     from pathlib import Path
 

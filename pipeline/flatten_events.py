@@ -1,12 +1,11 @@
-"""Flatten the per-game event files into one big JSONL.
+"""Flatten the per-game event files into one JSONL.
 
-Reads data/processed/events/**/*.json (output of build_event_collection.py)
-and writes data/processed/events_all.jsonl — one event per line, with the
-game-level fields (match_id, teams, official split) copied onto each event.
-The `split` column records SoccerNet's official assignment; resample as you
-like, but always split at match level (all events of a game stay together).
+Reads data/processed/events/**/*.json (from build_event_collection.py) and
+writes data/processed/events_all.jsonl, one event per line, with match_id,
+teams and the official SoccerNet split copied onto each event. If you
+resplit, keep all events of a match in the same split.
 
-Usage: python scripts/flatten_events.py
+Usage: python pipeline/flatten_events.py
 """
 
 import json

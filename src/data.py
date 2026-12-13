@@ -1,4 +1,4 @@
-"""Loading helpers for the event/query retrieval benchmark. Schema: handoff/DATA.md."""
+"""Loading helpers for the dataset splits. Schema: see README.md."""
 import json
 from pathlib import Path
 

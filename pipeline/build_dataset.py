@@ -1,36 +1,20 @@
-"""Materialize the clean, split dataset/ directory consumed by training/spotting/retrieval code.
+"""Write the final split files dataset/<split>/{events,queries}.jsonl.
 
-Everything in data/processed/ is the working pipeline area (intermediate
-per-game files, the full unsplit events_all.jsonl / queries.jsonl, in-progress
-rephrasing checkpoints). This script reads the *finished* outputs from there
-and writes a small, split-ready snapshot to dataset/<split>/{events,queries}.jsonl
-— nothing else, so it's safe to point model code at dataset/ directly.
+Reads data/processed/events_all.jsonl and data/processed/queries.jsonl. If
+data/processed/queries_rephrased.jsonl exists, its text_llm, rephrase_style
+and caption fields are merged by query_id; queries without a rephrasing keep
+only the template `text`. The output is rewritten in full on each run, so it
+can be rerun while rephrase_queries.py is still making progress.
 
-Rephrasing order doesn't matter for correctness — this script always reads
-whatever's on disk right now:
-  - If data/processed/queries_rephrased.jsonl exists (rephrase_queries.py's
-    checkpointed output), its text_llm/rephrase_style/etc. fields are merged
-    onto matching query_ids.
-  - Queries not yet rephrased (or if the file doesn't exist at all) simply
-    keep only the plain-template `text` field, with no `text_llm`.
-Rerun this script any time after rephrase_queries.py makes further progress
-to refresh dataset/ with newly-completed rephrasings — it always overwrites
-with a full, consistent snapshot rather than patching in place.
+Each query gets `text_for_training`: `text_llm` if present and not flagged by
+rephrase_queries.flag_narrowing(), otherwise the template `text`. `text_llm`
+is kept on every row, flagged or not.
 
-Every merged row also gets `text_for_training`: `text_llm` when it exists and
-rephrase_queries.flag_narrowing() finds nothing suspicious about it, else the
-plain-template `text` (always factually correct by construction). This is
-the field model code should actually train on — a small, known fraction of
-rows (see the printed flagged-row count) fall back to the plain template
-rather than risk training on a rephrase with a dropped ordinal, an invented
-team/player, or a narrowed multi-answer query. `text_llm` itself is kept
-as-is on every row for inspection even when flagged.
+train/queries.jsonl keeps only templates with template_seen_in_train == true.
+valid/test keep all templates, including the held-out ones (see
+HELDOUT_TEMPLATES in generate_queries.py).
 
-train/queries.jsonl is already filtered to template_seen_in_train == true
-(the actual trainable set); valid/test keep every template, including the
-held-out ones, by design — see generate_queries.py's HELDOUT_TEMPLATES.
-
-Usage: python scripts/build_dataset.py
+Usage: python pipeline/build_dataset.py
 """
 
 import json

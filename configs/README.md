@@ -1,6 +1,6 @@
 # Paper configurations
 
-Everything needed to retrain and re-evaluate the four fine-tuned models reported in the paper.
+Configurations to retrain and re-evaluate the four fine-tuned models in the paper.
 
 | File | Content |
 |---|---|
@@ -52,8 +52,8 @@ python scripts/run_video_baselines.py --split test --model siglip --limit-matche
 ## Held-out categories and model selection
 
 The five held-out categories (`template_seen_in_train=false`: `after_minute`, `every_event_before_minute`,
-`player_first`, `player_last`, `before_red_card`) are **excluded from training only**. They appear in both
-validation (1,862 queries) and test (1,966 queries); they are not reserved exclusively for test.
+`player_first`, `player_last`, `before_red_card`) are excluded from training only. They appear in both
+validation (1,862 queries) and test (1,966 queries).
 
 How validation was used for the published runs: after each epoch the adapter was saved, and the epoch was
 chosen by mAP on the full query set (seen and unseen categories) of the first 20 validation matches

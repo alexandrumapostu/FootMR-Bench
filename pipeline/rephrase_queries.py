@@ -1,33 +1,24 @@
-"""Rephrase every query into natural-sounding text via a local Ollama model.
+"""Paraphrase each query in data/processed/queries.jsonl with a local Ollama model.
 
-Same two-style design as the earlier Anthropic-API version (now archived at
-archive/rephrase_queries_anthropic.py — kept for reference, no longer run):
+Two styles:
 
-  A. Conversational — full sentences, mixed statements/questions/possessives
-     ("the goal Messi scored", "when did Ramos get booked?").
-  B. Search-bar — terse, keyword-forward, articles dropped where natural
-     ("Messi goal second half", "Ramos yellow card").
+  A. Conversational: full sentences or questions ("when did Ramos get booked?").
+  B. Search bar: short keyword queries ("Messi goal second half").
 
-All of TRAIN is style A. VALID and TEST are a 50/50 deterministic split of A
-and B (by hashing query_id). Player names, teams, and constraints come
-straight from generate_queries.py's `text` and are trusted; the attached
-`caption_context` is not — only captions matched with match_type == "label"
-(the reliable path, not the loose "keyword" fallback) are ever shown to the
-model, and the prompt frames it as optional color, never a source of new
-facts. See build_prompt() for the exact instructions.
+Train uses style A only. Valid and test are split 50/50 between A and B by a
+hash of query_id. The structured constraints and template `text` are treated
+as ground truth. Captions are shown to the model only when matched by label
+(not by keyword), and only for wording. See build_prompt().
 
-This calls a **local** model through Ollama instead of a hosted API — no key,
-no per-token cost, but also no cloud-scale throughput: expect hours to cover
-the full ~54k-query dataset on a single consumer GPU. Progress is
-checkpointed — output rows are appended as they complete and already-done
-query_ids are skipped on restart — so it's safe to Ctrl-C and resume, or run
-unattended in the background.
+Writes data/processed/queries_rephrased.jsonl, appending rows as they finish.
+Query_ids already in that file are skipped, so the script can be stopped and
+rerun to resume. The full set (~54k queries) takes hours on one consumer GPU.
 
 Usage:
     ollama pull llama3.1:8b        # once
-    python scripts/rephrase_queries.py
-    python scripts/rephrase_queries.py --limit 20 --workers 2   # cheap dry run
-    python scripts/rephrase_queries.py                          # resumes automatically
+    python pipeline/rephrase_queries.py
+    python pipeline/rephrase_queries.py --limit 20 --workers 2   # cheap dry run
+    python pipeline/rephrase_queries.py                          # resumes automatically
 """
 
 import argparse
@@ -88,7 +79,7 @@ def load_game(match_id: str) -> dict:
 
 
 def trusted_caption_context(match_id: str, relevant: list[str]) -> str | None:
-    """Caption text for `relevant`, but only from high-confidence matches."""
+    """Captions of the `relevant` events, keeping only label matches."""
     game = load_game(match_id)
     events_by_id = {e["event_id"]: e for e in game["events"]}
     texts = []
@@ -101,7 +92,7 @@ def trusted_caption_context(match_id: str, relevant: list[str]) -> str | None:
 
 
 def style_for(query: dict) -> str:
-    """Train = always A. Valid/test = deterministic 50/50 split of A/B."""
+    """Train: always A. Valid/test: A or B from a hash of query_id."""
     if query["split"] == "train":
         return "A"
     digest = hashlib.md5(query["query_id"].encode()).hexdigest()
@@ -109,9 +100,7 @@ def style_for(query: dict) -> str:
 
 
 def build_prompt(query: dict, caption: str | None, style: str) -> str:
-    # goal_event_id / card_event_id are internal bookkeeping (for the
-    # "before X" relational templates) — not user-facing facts. Drop them
-    # so the model can't echo a bare event ID into the rephrased text.
+    # Drop goal_event_id / card_event_id so the model cannot copy event IDs.
     facts = {k: v for k, v in query["constraints"].items() if not k.endswith("_event_id")}
     prompt = (
         "You write short search queries for moments in a soccer match, in "
@@ -245,11 +234,9 @@ BEFORE_CONNECTORS = ("before", "prior to", "leading up to", "led up to", "ahead 
                      "preceding", "in the buildup to", "build-up to", "build up to",
                      "led to", "leads to", "resulted in", "resulting in", "caused")
 GENERALITY_WORDS = ("every", "any", "all", "each", "multiple")
-# Keywords used to check the label's own noun survived the rephrase at all,
-# and (with an "s" appended) to check plurality on multi-answer queries.
-# Deliberately generous with synonyms — this only ever triggers a flag (safe
-# fallback to the plain template), never a silent accept, so recall matters
-# more than precision here.
+# Words that show the label survived the rephrase; with "s" appended, also used
+# to check plurals on multi-answer queries. Broad on purpose: a miss only
+# triggers a flag and a fallback to the template text.
 LABEL_KEYWORDS = {
     "Goal": ("goal",),
     "Penalty": ("penalty", "penalties"),
@@ -268,14 +255,10 @@ LABEL_KEYWORDS = {
 
 
 def flag_narrowing(query: dict, text_llm: str) -> list[str]:
-    """Cheap heuristics for the failure modes actually observed: dropping the
-    "first"/"last" ordinal that makes a single-answer query unambiguous,
-    misreading before_minute/after_minute as "at"/"final minute", inventing a
-    team or player the structured facts don't name (checked for every query,
-    not just multi-answer ones — the "Arsenal last substitution" bug showed
-    up on an n_relevant==1 query), and narrowing a multi-answer query to one
-    instance. Not exhaustive — flags rows worth a human look, not proof of
-    correctness either way.
+    """Heuristic checks for common rephrasing errors; returns flag names.
+
+    Covers a missing label word or ordinal, a misread minute, an invented team
+    or player, and a multi-answer query narrowed to one event. Not exhaustive.
     """
     flags = []
     constraints = query["constraints"]
@@ -304,9 +287,8 @@ def flag_narrowing(query: dict, text_llm: str) -> list[str]:
             flags.append("minute_number_dropped")
 
     if "team" not in constraints and "team_name" not in constraints:
-        # Relational templates (before_goal/before_red_card) legitimately
-        # carry a team name in the plain-template `text` itself even though
-        # it's not in `constraints` (see build_prompt) — that's not injected.
+        # before_goal/before_red_card can name a team in `text` but not in
+        # `constraints`, so only flag names absent from `text`.
         plain_text = query.get("text", "")
         game = load_game(query["match_id"])
         for team_name in (game.get("home_team"), game.get("away_team")):
@@ -330,16 +312,9 @@ def flag_narrowing(query: dict, text_llm: str) -> list[str]:
         if any(p and p.lower() in text_lower for p in players):
             flags.append("named_player_injected")
 
-        # Structured `player` extraction is often None even when the caption
-        # plainly names someone (e.g. two names in one sentence => ambiguous,
-        # see extract_player() in build_event_collection.py) — catch those
-        # too by looking for a "Firstname Lastname"-shaped phrase in the
-        # rephrase that also appears in the (trusted-only) caption context.
-        # A team name (e.g. "Real Madrid", "Maccabi Tel Aviv") is a legitimate
-        # match for this same regex shape — strip both team names out of the
-        # text *before* scanning so a 3+-word team name can't leave a
-        # 2-word remainder (e.g. "Maccabi Tel") that then fails an exact-match
-        # exclusion check.
+        # `player` is often None even when the caption names someone, so also
+        # flag "Firstname Lastname" phrases that appear in the caption. Team
+        # names are removed first so they are not matched as names.
         caption = query.get("caption_context") or ""
         text_without_teams = text_llm
         for team_name in (game.get("home_team"), game.get("away_team")):
@@ -398,11 +373,10 @@ def main() -> None:
     parser.add_argument("--model", default="llama3.1:8b")
     parser.add_argument("--ollama-url", default="http://localhost:11434")
     parser.add_argument("--workers", type=int, default=2,
-                        help="local GPU inference is the bottleneck, not I/O — "
-                             "raising this rarely helps unless Ollama is configured "
-                             "for multiple parallel model instances")
+                        help="parallel requests; more only helps if Ollama "
+                             "serves several requests in parallel")
     parser.add_argument("--limit", type=int, default=None,
-                        help="only process this many queries total (for a cheap dry run)")
+                        help="process at most this many queries (for a dry run)")
     args = parser.parse_args()
 
     all_queries = [json.loads(l) for l in QUERIES_PATH.open(encoding="utf-8")]

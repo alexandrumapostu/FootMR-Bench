@@ -1,5 +1,4 @@
-"""Sample frames from data/soccernet/<match_id>/<half>_224p.mkv for a
-given event window [start_sec, end_sec]."""
+"""Sample frames for an event window from data/soccernet/<match_id>/<half>_224p.mkv."""
 from pathlib import Path
 
 import cv2
@@ -18,11 +17,8 @@ def sample_frames(match_id: str, half: int, start_sec: float, end_sec: float,
                    num_frames: int = 8, cache_key: str | None = None) -> list[Image.Image]:
     """Return `num_frames` PIL RGB frames evenly spaced within [start_sec, end_sec].
 
-    `cache_key`, when set, caches the decoded pixels on disk under
-    cache/frames/<cache_key>/... keyed by (match_id, half, window, num_frames).
-    Only worth it for multi-epoch training (LoRA re-reads the same events every
-    epoch) - one-pass eval runs leave this unset, since the embedding cache
-    already avoids recompute across separate runs.
+    If `cache_key` is set, decoded frames are cached under cache/frames/<cache_key>/.
+    Useful for multi-epoch training; eval relies on the embedding cache instead.
     """
     if cache_key is not None:
         cache_path = (FRAME_CACHE_DIR / cache_key / match_id /

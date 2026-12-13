@@ -53,14 +53,9 @@ def mrr(ranked_ids: list[str], relevant: set[str]) -> float:
 
 
 def auc_roc(ranked_ids: list[str], relevant: set[str]) -> float | None:
-    """Area under the ROC curve for this query's ranking, treating each
-    candidate event as a binary classification (relevant vs not). Computed
-    directly from rank order via the standard Mann-Whitney U equivalence -
-    AUC = (concordant positive/negative pairs) / (n_positive * n_negative) -
-    so it needs no raw model scores, only the ranking, same as every other
-    metric here. Returns None when undefined (every candidate in the match
-    is relevant, or none are) - callers should skip such queries rather
-    than treat None as 0.
+    """Per-query ROC AUC computed from the ranking (Mann-Whitney U).
+
+    Returns None when every candidate is relevant or none is; callers skip it.
     """
     neg_total = sum(1 for eid in ranked_ids if eid not in relevant)
     pos_total = len(ranked_ids) - neg_total
@@ -77,11 +72,9 @@ def auc_roc(ranked_ids: list[str], relevant: set[str]) -> float | None:
 
 
 def roc_curve_points(ranked_ids: list[str], relevant: set[str]):
-    """(fpr, tpr) point lists tracing this single query's ROC curve, swept
-    one rank position at a time (threshold = top-1, top-2, ... top-n). None
-    when undefined, same condition as auc_roc. Used to build macro-averaged
-    ROC curves across many queries (interpolate each query's curve onto a
-    common FPR grid, then average) - see scripts/plot_roc_curves.py.
+    """(fpr, tpr) points of this query's ROC curve, one per rank cutoff.
+
+    None when undefined, as in auc_roc.
     """
     neg_total = sum(1 for eid in ranked_ids if eid not in relevant)
     pos_total = len(ranked_ids) - neg_total
@@ -100,15 +93,9 @@ def roc_curve_points(ranked_ids: list[str], relevant: set[str]):
 
 
 def precision_recall_points(ranked_ids: list[str], relevant: set[str]):
-    """(recall, precision) point lists tracing this single query's
-    precision-recall curve - one point per relevant item retrieved, in rank
-    order. None when `relevant` is empty. Used to build macro-averaged PR
-    curves across many queries (interpolate each query's curve onto a common
-    recall grid via the standard max-precision-at-or-above-recall envelope,
-    then average) - see scripts/plot_pr_curves.py. The area under the
-    macro-averaged curve approximates, but is not numerically identical to,
-    mAP (average_precision averaged over queries without interpolation) -
-    same relationship this project's AUC-ROC has to roc_curve_points.
+    """(recall, precision) points of this query's PR curve, one per relevant hit.
+
+    None when `relevant` is empty.
     """
     if not relevant:
         return None
@@ -124,18 +111,14 @@ def precision_recall_points(ranked_ids: list[str], relevant: set[str]):
 
 
 def evaluate_queries(queries: list[dict], rank_fn, ks=(1, 5, 10)) -> dict:
-    """rank_fn(query) -> list[event_id] sorted by descending predicted score,
-    scoped to that query's match. Returns mean metrics over all queries.
-    """
+    """Mean metrics over queries; rank_fn(query) returns the match's event_ids, best first."""
     totals = {f"recall@{k}": 0.0 for k in ks}
     totals["map"] = 0.0
     totals["mrr"] = 0.0
     totals["auc"] = 0.0
     totals.update({f"ndcg@{k}": 0.0 for k in ks})
     n = 0
-    n_auc = 0  # separate count - auc_roc() is undefined (None) when a match has no
-    # negatives (every event relevant) or no positives, which can't happen for the
-    # other metrics once `relevant` is non-empty, so it needs its own denominator.
+    n_auc = 0  # AUC has its own denominator: it is undefined when a match has no negatives
     for q in queries:
         relevant = set(q["relevant"])
         if not relevant:

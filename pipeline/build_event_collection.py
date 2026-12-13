@@ -1,13 +1,13 @@
 """Build per-match event collections from SoccerNet Labels-v2.json.
 
-Each game produces one JSON in data/processed/events/<league>/<season>/<game>.json:
-  - game-level metadata (teams, score, date, official split, source of events)
-  - one entry per Labels-v2 annotation, with a context window and, when the
-    game is covered by SoccerNet-Caption, the nearest human commentary text.
+Writes one JSON per game to data/processed/events/<league>/<season>/<game>.json
+with game metadata (teams, score, date, official split) and one entry per kept
+annotation: a context window, plus the matched commentary and player name when
+the game is covered by SoccerNet-Caption.
 
 Usage (from project root):
-    python scripts/build_event_collection.py
-    python scripts/build_event_collection.py --window 10 --caption-tolerance 30
+    python pipeline/build_event_collection.py
+    python pipeline/build_event_collection.py --window 10 --caption-tolerance 30
 """
 
 import argparse
@@ -22,20 +22,17 @@ DATA_DIR = PROJECT_ROOT / "data" / "soccernet"
 CAPTION_DIR = DATA_DIR / "caption-2023"
 OUT_DIR = PROJECT_ROOT / "data" / "processed" / "events"
 
-# Of the 17 SoccerNet action-spotting classes, these are the ones worth asking
-# about; the rest (Ball out of play, Throw-in, Clearance, Kick-off, Indirect
-# free-kick) are high-frequency filler with no retrieval value and are
-# dropped at the source. Keep in sync with generate_queries.SALIENT_LABELS.
+# SoccerNet classes we keep. Ball out of play, Throw-in, Clearance, Kick-off and
+# Indirect free-kick are frequent filler and are dropped here.
+# Keep in sync with generate_queries.SALIENT_LABELS.
 SALIENT_LABELS = {
     "Goal", "Penalty", "Corner", "Direct free-kick", "Shots on target",
     "Shots off target", "Substitution", "Offside", "Yellow card",
     "Red card", "Yellow->red card", "Foul",
 }
 
-# Labels a caption sentence reliably names one actor for ("the foul by X",
-# "the goal by X", "the yellow card X received") — the rest (Corner, Shots,
-# Offside, Substitution, Penalty) either aren't asked about by player or the
-# caption doesn't consistently single out one name for them.
+# Labels whose captions reliably name a single player ("the foul by X",
+# "the yellow card X received"). Other labels get no player.
 PLAYER_LABELS = {"Goal", "Yellow card", "Red card", "Yellow->red card",
                  "Direct free-kick", "Foul"}
 
@@ -103,12 +100,10 @@ def _name_hits(text: str, names: list[str]) -> set[str]:
 
 
 def extract_player(caption_text: str, event_team: str, roster: list[dict]) -> str | None:
-    """The one roster player (on `event_team`) named in this caption, if unambiguous.
+    """Return the single `event_team` player named in the caption, else None.
 
-    Captions consistently name the acting player, e.g. "The foul by John Terry
-    (Chelsea) ..." or "... after John Terry (Chelsea) brought his opponent
-    down." Filtering candidates to the event's own team resolves the common
-    two-name case (fouler + the player fouled) without parsing grammar.
+    Restricting to the event's team handles the usual two-name case (fouler
+    and fouled player).
     """
     if event_team not in ("home", "away"):
         return None
@@ -118,7 +113,7 @@ def extract_player(caption_text: str, event_team: str, roster: list[dict]) -> st
     if len(long_hits) == 1:
         return next(iter(long_hits))
     if len(long_hits) > 1:
-        return None  # two same-team players named — genuinely ambiguous
+        return None  # two same-team players named: ambiguous
 
     short_names = [p["short_name"] for p in team_roster if p["short_name"]]
     short_hits = _name_hits(caption_text, short_names)
@@ -139,9 +134,8 @@ CAPTION_LABEL_MAP = {
     "Penalty": {"penalty", "penalty-missed"},
 }
 
-# Fallback: keywords that must appear in the caption text (lowercase) for it
-# to count as describing an event of this label. Labels absent here (and not
-# in CAPTION_LABEL_MAP) never get a caption attached.
+# Fallback when the caption label does not match: keywords (lowercase) that must
+# appear in the caption text. Labels in neither map never get a caption.
 CAPTION_KEYWORDS = {
     "Corner": ["corner"],
     "Substitution": ["substitut", "replaces", "comes on for"],
@@ -175,14 +169,11 @@ def caption_compatible(cap: dict, event_label: str) -> str | None:
 
 def assign_captions(events: list[dict], captions: list[dict], tolerance: int,
                     keyword_tolerance: int) -> dict[int, dict]:
-    """One-to-one event<->caption assignment for a whole match.
+    """Greedy one-to-one matching of events and captions for one match.
 
-    A comment describes one moment, so each caption may be attached to at most
-    one event (and each event gets at most one caption). Candidate pairs must
-    be same-half and semantically compatible; label-tagged matches are allowed
-    within `tolerance` s, weaker keyword matches only within the stricter
-    `keyword_tolerance` s. Greedy assignment: label matches before keyword
-    matches, closer in time first. Returns {event_index: caption_dict}.
+    Pairs must be in the same half and compatible: label matches within
+    `tolerance` s, keyword matches within `keyword_tolerance` s. Label matches
+    go first, then closest in time. Returns {event_index: caption_dict}.
     """
     candidates = []
     for ei, ev in enumerate(events):
@@ -226,7 +217,7 @@ def build_game(labels_path: Path, split_map: dict[str, str], window: int, tolera
         if ann.get("visibility") != "visible":
             continue  # drop events not shown on screen
         half, t = game_time_to_seconds(ann["gameTime"])
-        # `position` is the annotation time in ms — finer than the MM:SS string.
+        # `position` is in ms, finer than the MM:SS string.
         position_ms = int(ann["position"]) if str(ann.get("position", "")).isdigit() else None
         if position_ms is not None:
             t = round(position_ms / 1000)
@@ -270,7 +261,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--window", type=int, default=10, help="context half-window in seconds")
     parser.add_argument("--caption-tolerance", type=int, default=30,
-                        help="max |dt| in seconds to attach a caption to an event")
+                        help="max time gap in seconds between an event and its caption")
     args = parser.parse_args()
 
     split_map = load_split_map()

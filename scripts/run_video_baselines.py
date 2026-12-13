@@ -48,48 +48,36 @@ def main():
     parser.add_argument("--model", default="all", choices=[*MODELS, "all"])
     parser.add_argument("--num-frames", type=int, default=8)
     parser.add_argument("--window-radius", type=float, default=10,
-                         help="Event window half-width in seconds (default: dataset's native +-10s). "
-                              "Grid ablation found +-5s beats +-10s at equal frame count - use 5 "
-                              "when evaluating a LoRA checkpoint trained at +-5s.")
+                         help="Event window half-width in seconds (default: the dataset's native +-10s). "
+                              "Use 5 to evaluate a LoRA adapter trained with the default +-5s.")
     parser.add_argument("--limit-matches", type=int, default=5,
-                         help="Only use the first N matches (0 = all). Keep this small "
-                              "while iterating - each event needs a video decode + forward pass.")
+                         help="Only use the first N matches (0 = all). Each event costs a video decode "
+                              "and a forward pass.")
     parser.add_argument("--limit-queries-per-match", type=int, default=0,
                          help="Cap queries per match (0 = no cap), for a quick sanity check.")
     parser.add_argument("--train-only-templates", action="store_true",
                          help="Keep only queries whose template_id was seen in training.")
     parser.add_argument("--unseen-only-templates", action="store_true",
-                         help="Keep only queries whose template_id was held out of training - the "
-                              "'new match, unseen phrasing' slice (see README.md's Dataset section).")
+                         help="Keep only queries whose template_id was held out of training.")
     parser.add_argument("--skip-random", action="store_true")
     parser.add_argument("--lora-adapter", default=None,
-                         help="Path to a LoRA adapter dir saved by scripts/train_lora.py. When set, "
-                              "adds a <family>-lora ranker to the run - requires --lora-family.")
+                         help="LoRA adapter dir saved by scripts/train_lora.py; adds a <family>-lora "
+                              "ranker. Requires --lora-family.")
     parser.add_argument("--lora-family", default=None, choices=list(LORA_FAMILIES),
-                         help="Which architecture the adapter was trained on (determines how it's loaded "
-                              "and ranked - frame-pool for clip4clip/siglip, native video tower for xclip).")
+                         help="Architecture the adapter was trained on; sets how it is loaded and ranked.")
     parser.add_argument("--lora-base", default=None,
-                         help="Base checkpoint the --lora-adapter was trained on top of "
-                              "(defaults to --lora-family's standard checkpoint).")
+                         help="Base checkpoint of --lora-adapter (default: --lora-family's standard checkpoint).")
     parser.add_argument("--ordinal-rerank", action="store_true",
-                         help="Also add a <...>+ordinal-rerank row next to --lora-adapter's: a "
-                              "post-hoc, zero-retraining re-ranking of 'first X'/'last X' queries by "
-                              "each candidate's own (known, not predicted) timestamp, weighted by the "
-                              "base model's own confidence - see src/rerank.py. Reuses the same cached "
-                              "embeddings, so this adds negligible time to the run.")
+                         help="Add a +ordinal-rerank row for the LoRA ranker: re-ranks 'first X'/'last X' "
+                              "queries by event timestamp, weighted by 1/rank confidence (see src/rerank.py).")
     parser.add_argument("--ordinal-rerank-top-k", type=int, default=10,
                          help="How many of the base ranking's top candidates get re-ranked.")
     parser.add_argument("--ordinal-rerank-softmax", action="store_true",
-                         help="Also add a <...>+ordinal-rerank(softmax) row: same re-ranking as "
-                              "--ordinal-rerank, but confidence is softmax(cosine_similarity x "
-                              "logit_scale) - the model's actual trained-objective probability - "
-                              "instead of the 1/rank proxy. Independent of --ordinal-rerank, so you "
-                              "can pass either flag alone or both together for a 3-way comparison.")
+                         help="Add a +ordinal-rerank(softmax) row: as --ordinal-rerank, but confidence is "
+                              "softmax(cosine x logit_scale). Can be combined with --ordinal-rerank.")
     parser.add_argument("--save-predictions-dir", default=None,
-                         help="Also write each ranker's predictions to <dir>/<ranker-name>.jsonl, in "
-                              "the format scripts/evaluate_predictions.py expects - lets that generic "
-                              "scoring script reproduce this run's numbers independently, and is the "
-                              "format to hand off predictions from any other codebase for scoring here.")
+                         help="Write each ranker's predictions to <dir>/<ranker-name>.jsonl, in the "
+                              "format eval/evaluate_predictions.py expects.")
     args = parser.parse_args()
 
     events, queries = load_split(args.split)

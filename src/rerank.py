@@ -1,60 +1,38 @@
-"""Eval-time re-ranking for ordinal ("first X" / "last X") queries - a
-hybrid neuro-symbolic post-process, not a trained component.
+"""Training-free re-ranking for ordinal ("first X" / "last X") queries.
 
-Why this exists: every event is embedded independently (src/baselines.py),
-with no architectural access to its timestamp or position relative to other
-events - and empirically the fine-tuned models score at/below random chance
-on queries that require picking the chronologically first/last of several
-same-type candidates (see REPORT.md). But each candidate event's own
-timestamp IS known at eval time - it's the fixed GT window this whole
-benchmark is built on, not something predicted - so a cheap fix is
-possible without retraining anything.
+Each event is embedded on its own, so the models cannot tell which of several
+same-type events came first or last. Event timestamps are known at eval time
+(they define the GT windows), so we re-rank the top candidates with them.
 
-Leakage guard: ordinal intent ("first" vs "last") is detected from the
-query's OWN TEXT only, via detect_ordinal_intent() - never from
-query["constraints"]["which"] or template_id, which encode the
-ground-truth-generation rule itself and would make this a lookup table,
-not a real re-ranking signal. 97% of ordinal-template test queries still
-contain the literal word after the LLM paraphrase pass, so text-only
-detection is practical.
+Leakage guard: ordinal intent is detected from the query text only, never from
+query["constraints"] or template_id, which encode the GT rule. 97% of ordinal
+test queries keep the word "first"/"last" after paraphrasing.
 
-The combination is "the model's own confidence x how well this candidate
-fits the requested ordinal position", not a hard filter+sort - a hard
-sort-by-timestamp can be fooled by a wrong-type event that happens to have
-an extreme timestamp (see ordinal_aware_rerank's docstring for a worked
-example); multiplying by the base model's confidence keeps a low-similarity
-wrong-type event from winning just because its timestamp fits.
+Scores combine model confidence with timestamp fit rather than sorting by time,
+so a weak wrong-type event cannot win on timestamp alone.
 """
 import math
 import re
 from pathlib import Path
 from typing import Callable
 
-# "first half"/"second half"/"last half" is a time-scope phrase, not an
-# ordinal-of-event-type reference - strip it out before searching, or
-# queries like "every corner in the first half" (multi-relevant - wants ALL
-# corners in that half, not the earliest one) get misdetected as ordinal
-# just because the word "first" appears. Checked empirically: after this
-# exclusion, every query the detector fires on has exactly one relevant
-# event (as it logically must - "the first X" can only mean one specific
-# event), confirming the exclusion is doing its job.
+# "first/second/last half" is a time scope, not an ordinal. Strip it so that
+# "every corner in the first half" is not detected as ordinal.
 _SCOPE_PHRASE_RE = re.compile(r"\b(first|second|last)\s+half\b", re.IGNORECASE)
 _ORDINAL_RE = re.compile(r"\b(first|last)\b", re.IGNORECASE)
 
 
 def detect_ordinal_intent(text: str) -> str | None:
-    """'first', 'last', or None - decided from the query's own text only."""
+    """Return 'first', 'last' or None, from the query text only."""
     stripped = _SCOPE_PHRASE_RE.sub("", text)
     m = _ORDINAL_RE.search(stripped)
     return m.group(1).lower() if m else None
 
 
 def detect_half_scope(text: str) -> int | None:
-    """1 if the query names 'first half', 2 if 'second half' or 'last half',
-    else None - the same phrase detect_ordinal_intent strips out (there, only
-    to avoid a false ordinal trigger); here we keep which half it named, so
-    ordinal_aware_rerank can restrict its timestamp comparison to candidates
-    actually in that half instead of comparing across the whole match.
+    """Return 1 for 'first half', 2 for 'second/last half', else None.
+
+    Used to restrict the timestamp comparison to the named half.
     """
     m = _SCOPE_PHRASE_RE.search(text)
     if not m:
@@ -64,24 +42,13 @@ def detect_half_scope(text: str) -> int | None:
 
 def build_softmax_confidence_fn(family: str, adapter_dir: str, base_model_name: str | None = None,
                                  device: str | None = None):
-    """Real, trained-objective confidence instead of the 1/rank proxy:
-    softmax(cosine_similarity x logit_scale) over the candidates being
-    re-ranked - exactly the quantity multi_positive_info_nce (the training
-    loss) optimizes, logit_scale (a learned temperature) included. Unlike
-    1/rank, this is sensitive to HOW CLOSE the model's own similarity
-    scores are, not just their order - e.g. a near-tie between the top two
-    candidates yields near-equal confidence, letting the timestamp signal
-    actually decide; 1/rank would instead always treat #1 as "worth 2x #2"
-    regardless of how uncertain the model actually was.
+    """Confidence as softmax(cosine x logit_scale) over the candidates.
 
-    Loads each candidate's embedding from the on-disk cache (already
-    computed by whichever eval run produced the base ranking - see
-    src/embed_cache.py) and only runs a fresh forward pass for the query's
-    own text (cheap - no video decode). Returns a confidence_fn(query,
-    candidate_ids) -> dict[event_id, float] | None - None signals a cache
-    miss, so the caller can fall back to the 1/rank proxy instead of
-    silently re-embedding every candidate from scratch (slow, and this
-    function is meant to reuse an eval that already ran, not redo it).
+    This is the quantity the training loss optimizes and, unlike 1/rank, it
+    reflects how close the scores are. Candidate embeddings are read from the
+    embedding cache; only the query is encoded. Returns
+    confidence_fn(query, candidate_ids) -> dict[event_id, float], or None on a
+    cache miss so the caller falls back to 1/rank.
     """
     import numpy as np
     import torch
@@ -127,7 +94,7 @@ def build_softmax_confidence_fn(family: str, adapter_dir: str, base_model_name: 
         for eid in candidate_ids:
             path = event_cache_path(model_key, query["match_id"], eid)
             if not path.exists():
-                return None  # cache miss - caller falls back to the rank-based proxy
+                return None  # cache miss: caller falls back to 1/rank
             vecs[eid] = np.load(path)
         qvec = embed_query(query_text(query))
         scaled = {eid: float(qvec @ v) * logit_scale for eid, v in vecs.items()}
@@ -143,33 +110,20 @@ def ordinal_aware_rerank(rank_fn: Callable[[dict], list[str]], events_by_match: 
                           top_k: int = 10, query_text_fn=None,
                           confidence_fn: Callable[[dict, list[str]], dict[str, float] | None] | None = None
                           ) -> Callable[[dict], list[str]]:
-    """Wrap any rank_fn(query) -> list[event_id] so ordinal queries get
-    re-ranked within their own top_k; every other query passes through
-    completely unchanged.
+    """Wrap rank_fn so ordinal queries are re-ranked within their top_k.
 
-    For each of the top_k candidates:
-      confidence = 1 / rank_in_original_list      (the base model's own guess, as a 0-1 proxy)
-      time_fit   = 1 / rank_by_timestamp           (best-fitting timestamp = 1, among just these top_k)
+    Other queries pass through unchanged. For each top_k candidate:
+      confidence = 1 / original rank (or confidence_fn, if given)
+      time_fit   = 1 / rank by timestamp among the top_k
       combined   = confidence * time_fit
-    Re-sorted by combined, descending; events beyond top_k are appended
-    after, in their original order.
+    The head is sorted by combined score; the rest keeps its order.
 
-    Example of why this beats a hard filter+sort: top_k has a Shots-on-target
-    event that snuck in weakly (rank 8, confidence 0.125) with the earliest
-    raw timestamp in the group, and the true Corner answer sits at rank 1
-    (confidence 1.0) with the 3rd-earliest timestamp. A hard "just take the
-    earliest timestamp" rule would wrongly promote the off-type event to #1.
-    Here: Shots-on-target gets confidence 0.125 x time_fit 1.0 = 0.125;
-    the correct Corner gets confidence 1.0 x time_fit 0.33 = 0.33 - it wins,
-    because its much higher base confidence outweighs its worse (but not
-    terrible) timestamp fit.
+    Example: an off-type event at rank 8 (0.125) with the earliest timestamp
+    scores 0.125, while the correct event at rank 1 with the 3rd-earliest
+    timestamp scores 1.0 x 0.33 = 0.33 and stays on top.
 
-    Half-scoped queries ("the first X in the second half"): time_fit is
-    computed only among top_k candidates in the named half - a candidate from
-    the other half cannot be the answer regardless of confidence, so it gets
-    time_fit=0 rather than competing on a match-wide timestamp comparison it
-    can never legitimately win. Falls back to the match-wide comparison if
-    none of top_k happen to be in the named half.
+    For half-scoped queries, time_fit is computed only among candidates in the
+    named half (others get 0), falling back to the whole match if none are.
     """
     from src.data import query_text as default_query_text
     query_text_fn = query_text_fn or default_query_text

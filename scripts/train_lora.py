@@ -1,33 +1,23 @@
-"""LoRA + contrastive (InfoNCE) fine-tuning on dataset/train, for any of
-clip4clip (both backbones), SigLIP, or X-CLIP.
+"""LoRA fine-tuning on dataset/train with a contrastive (InfoNCE) loss, for
+clip4clip (ViT-B/32 or ViT-L/14), MetaCLIP, SigLIP or X-CLIP.
 
-Recipe: LoRA adapters on a frozen checkpoint (both towers by default -
-attention projections + the final text/visual embedding heads), trained with
-an InfoNCE loss where positives = query <-> its relevant event(s), negatives
-= the other events in that same match. This mirrors exactly how eval ranks
-(src/baselines.py::_cosine_rank is always scoped to one match), so training
-and eval see the same negative distribution. See README.md's "LoRA
-fine-tuning" section for the full rationale and the ablation numbers behind
-the defaults below.
+LoRA adapters go on a frozen checkpoint (by default the attention projections
+and final embedding heads of both towers). Positives are a query's relevant
+event(s); negatives are the other events of the same match, as in eval, which
+always ranks within one match.
 
-Window defaults to +-5s/8 frames, not the dataset's native +-10s: a full grid
-ablation over frame count x window radius on clip4clip ViT-B/32 (reproduce
-with scripts/run_full_grid_ablation.py) found +-5s beats +-10s at every frame
-count for the same compute cost - see README.md for the numbers. Not
-re-verified on SigLIP/X-CLIP/ViT-L-14 - if you have time, re-running that
-ablation per model is worth it before trusting the default here.
+The window defaults to +-5s with 8 frames rather than the dataset's native
++-10s, following the window/frame ablation in the paper (clip4clip ViT-B/32
+only).
 
-Two architecturally different training paths, picked automatically from
---model:
-- clip4clip (either backbone) and SigLIP: "frame pool" - each event's frames
-  go through the image tower independently and get mean-pooled into one
-  vector (matching clip4clip_ranker/siglip_ranker in src/baselines.py).
-- X-CLIP: "video native" - all of an event's frames go through the video
-  tower together in one pass with temporal attention across frames (matching
-  xclip_ranker) - no mean-pooling, the model does its own temporal fusion.
+The forward pass depends on --model:
+- clip4clip, MetaCLIP, SigLIP ("frame pool"): frames go through the image
+  tower independently and are mean-pooled per event.
+- X-CLIP ("video native"): an event's frames go through the video tower
+  together, with temporal attention across frames.
 
-Saves a LoRA adapter (a few MB - NOT a full checkpoint) to --output-dir,
-loadable at eval time with src.baselines.lora_ranker or directly:
+Saves a LoRA adapter (a few MB, not a full checkpoint) to --output-dir. Load it
+with src.baselines.lora_ranker or directly:
 
     from peft import PeftModel
     from transformers import CLIPModel  # or SiglipModel / XCLIPModel
@@ -35,7 +25,7 @@ loadable at eval time with src.baselines.lora_ranker or directly:
     model = PeftModel.from_pretrained(base, "cache/lora/clip4clip-b32").merge_and_unload()
 
 Usage:
-    # smoke test - a few steps, confirms the pipeline runs end to end
+    # smoke test (a few steps)
     python scripts/train_lora.py --model siglip --output-dir cache/lora/smoke --max-steps 10 --eval-every 5 --eval-matches 2
 
     # real run
@@ -58,9 +48,8 @@ from src.data import group_events_by_match, load_split, query_text
 from src.metrics import evaluate_queries
 from src.video import sample_frames
 
-# model key -> (default base checkpoint, forward-pass kind, text padding
-# strategy - matched to each family's existing eval-side ranker in
-# src/baselines.py so training sees identical preprocessing to eval).
+# Per model: base checkpoint, forward-pass kind, text padding (same as the
+# eval rankers in src/baselines.py).
 MODEL_NAMES = {
     "clip4clip": "openai/clip-vit-base-patch32",
     "clip4clip-large": "openai/clip-vit-large-patch14",
@@ -77,15 +66,10 @@ TEXT_PADDING = {
     "siglip": "max_length", "xclip": True,
 }
 
-# Attention projections + the final embedding heads that produce the vectors
-# retrieval actually compares. Regexes (not plain lists) so text/vision-only
-# presets can restrict to one tower without hand-listing every layer index,
-# and so "both" can explicitly exclude architecture-specific extra modules
-# that the training/eval forward pass never actually touches (verified per
-# family - see REPORT.md: X-CLIP's prompts_generator looked relevant by name
-# but get_video_features()/get_text_features() never call it, confirmed with
-# forward hooks, so it's deliberately excluded - LoRA there would never get
-# a gradient).
+# LoRA targets: attention projections + final embedding heads, as regexes so
+# a preset can select one tower. X-CLIP's prompts_generator is excluded:
+# get_video_features()/get_text_features() never call it, so LoRA there would
+# get no gradient.
 LORA_TARGET_PRESETS = {
     "clip4clip": {
         "both": r".*(q_proj|k_proj|v_proj|out_proj)$|^(text_projection|visual_projection)$",
@@ -93,22 +77,16 @@ LORA_TARGET_PRESETS = {
         "vision": r".*vision_model.*(q_proj|k_proj|v_proj|out_proj)$|^visual_projection$",
     },
     "siglip": {
-        # SigLIP has no separate text_projection/visual_projection: the text
-        # tower's final projection is text_model.head (a plain Linear); the
-        # vision tower's is a whole attention-pooling head whose out_proj is
-        # already covered by the generic *_proj suffix match below.
+        # No text_projection/visual_projection in SigLIP: the text head is
+        # text_model.head; the vision pooling head's out_proj matches *_proj.
         "both": r".*(q_proj|k_proj|v_proj|out_proj)$|^text_model\.head$",
         "text": r".*text_model.*(q_proj|k_proj|v_proj|out_proj)$|^text_model\.head$",
         "vision": r".*vision_model.*(q_proj|k_proj|v_proj|out_proj)$",
     },
     "xclip": {
-        # Scoped to text_model./vision_model. explicitly (not a bare suffix
-        # match) because X-CLIP's prompts_generator.decoder.*.cross_attn also
-        # has its own q_proj/k_proj/v_proj - an unscoped pattern silently
-        # pulls those in too, even though they're dead weight for training
-        # (see module docstring above). message_fc is X-CLIP's per-frame
-        # cross-communication layer inside the vision tower - the mechanism
-        # most directly responsible for the video-specific temporal mixing.
+        # Scoped to text_model./vision_model. so the unused prompts_generator
+        # q/k/v_proj layers are not matched. message_fc is the cross-frame
+        # communication layer in the vision tower.
         "both": r".*(text_model|vision_model)\..*(q_proj|k_proj|v_proj|out_proj|message_fc)$"
                 r"|^(text_projection|visual_projection)$",
         "text": r".*text_model.*(q_proj|k_proj|v_proj|out_proj)$|^text_projection$",
@@ -116,7 +94,7 @@ LORA_TARGET_PRESETS = {
     },
 }
 LORA_TARGET_PRESETS["clip4clip-large"] = LORA_TARGET_PRESETS["clip4clip"]
-LORA_TARGET_PRESETS["metaclip"] = LORA_TARGET_PRESETS["clip4clip"]  # same CLIPModel class, just a different checkpoint
+LORA_TARGET_PRESETS["metaclip"] = LORA_TARGET_PRESETS["clip4clip"]  # same CLIPModel class
 
 
 def events_with_radius(events: list[dict], radius: float) -> list[dict]:
@@ -129,8 +107,8 @@ def events_with_radius(events: list[dict], radius: float) -> list[dict]:
 
 
 def build_match_queries(queries: list[dict], events_by_match: dict) -> dict[str, list[dict]]:
-    """Group queries by match, keeping only ones whose relevant event_ids
-    actually exist in that match's event list (defensive against any data drift)."""
+    """Group queries by match, dropping queries whose relevant events are
+    missing from that match."""
     by_match: dict[str, list[dict]] = {}
     for q in queries:
         m = q["match_id"]
@@ -143,61 +121,9 @@ def build_match_queries(queries: list[dict], events_by_match: dict) -> dict[str,
     return by_match
 
 
-def build_curriculum_tiers(match_queries: dict[str, list[dict]], difficulty_path: str,
-                            n_tiers: int = 3) -> list[set[str]]:
-    """Stratified-by-event-type curriculum tiers, from a difficulty file written
-    by scripts/score_curriculum_difficulty.py. Within each event-type label,
-    queries are sorted by descending pretrained AP (easiest first) and split
-    into n_tiers equal chunks - so tier 0 has the easiest queries from EVERY
-    label (easy goals AND easy corners AND easy fouls...), not just whichever
-    label the pretrained model happens to be best at overall. Returns n_tiers
-    sets of query_id, cumulative: tier i already contains all of tiers 0..i-1,
-    so "add data, don't walk through it" (REPORT.md curriculum notes) falls
-    out of just picking tiers[epoch] directly as the active query set.
-    """
-    scores = {}
-    with open(difficulty_path) as f:
-        for line in f:
-            rec = json.loads(line)
-            scores[rec["query_id"]] = (rec["label"], rec["ap"])
-
-    by_label: dict[str, list[tuple[str, float]]] = {}
-    all_ids, scored_ids = set(), set()
-    for qs in match_queries.values():
-        for q in qs:
-            qid = q["query_id"]
-            all_ids.add(qid)
-            if qid not in scores:
-                continue
-            scored_ids.add(qid)
-            label, ap = scores[qid]
-            by_label.setdefault(label, []).append((qid, ap))
-
-    tiers: list[set[str]] = [set() for _ in range(n_tiers)]
-    for items in by_label.values():
-        items.sort(key=lambda x: -x[1])  # highest AP (easiest) first
-        n = len(items)
-        for tier_idx in range(n_tiers):
-            lo, hi = n * tier_idx // n_tiers, n * (tier_idx + 1) // n_tiers
-            for qid, _ in items[lo:hi]:
-                tiers[tier_idx].add(qid)
-
-    # queries with no difficulty score (e.g. file scored a different query
-    # filter) default to the hardest tier, so nothing silently drops out.
-    tiers[-1] |= (all_ids - scored_ids)
-
-    cumulative, running = [], set()
-    for t in tiers:
-        running = running | t
-        cumulative.append(set(running))
-    return cumulative
-
-
 def sample_pool(match_events: list[dict], batch_queries: list[dict], neg_pool_size: int, rng: random.Random):
-    """Event pool for one training step: union of the batch's relevant
-    events (positives), plus random negatives from the rest of the match,
-    capped at neg_pool_size total - bounds step cost regardless of match size.
-    """
+    """Event pool for one step: the batch's relevant events plus random
+    negatives from the same match, at most neg_pool_size in total."""
     events_by_id = {e["event_id"]: e for e in match_events}
     pos_ids, seen = [], set()
     for q in batch_queries:
@@ -214,8 +140,8 @@ def sample_pool(match_events: list[dict], batch_queries: list[dict], neg_pool_si
 
 def embed_events_frame_pool(model, processor, device, match_id: str, pool_events: list[dict],
                              num_frames: int, cache_key: str | None) -> torch.Tensor:
-    """clip4clip/SigLIP: each frame through the image tower independently,
-    mean-pooled per event - matches clip4clip_ranker/siglip_ranker exactly."""
+    """Frame-pool models: embed frames with the image tower, mean-pool per
+    event (as in clip4clip_ranker/siglip_ranker)."""
     flat_frames = []
     for e in pool_events:
         start, end = e["window"]
@@ -230,9 +156,8 @@ def embed_events_frame_pool(model, processor, device, match_id: str, pool_events
 
 def embed_events_video_native(model, processor, device, match_id: str, pool_events: list[dict],
                                num_frames: int, cache_key: str | None) -> torch.Tensor:
-    """X-CLIP: all of an event's frames through the video tower together in
-    one pass (temporal attention across frames, no mean-pooling) - matches
-    xclip_ranker exactly, just batched across events for training throughput."""
+    """X-CLIP: embed each event's frames together with the video tower (as in
+    xclip_ranker, batched across events)."""
     videos = []
     for e in pool_events:
         start, end = e["window"]
@@ -253,11 +178,10 @@ def embed_queries(model, processor, device, texts: list[str], text_padding) -> t
 
 
 def multi_positive_info_nce(sims: torch.Tensor, pos_mask: torch.Tensor, logit_scale: torch.Tensor) -> torch.Tensor:
-    """sims: (B, M) cosine similarities, query x event pool.
-    pos_mask: (B, M) bool, at least one True per row (queries can have up to 6
-    relevant events - see the dataset README for how multi-answer queries are
-    built). Standard multi-positive InfoNCE:
-    -log( sum_pos exp(sim*scale) / sum_all exp(sim*scale) ), averaged over the batch.
+    """Multi-positive InfoNCE, averaged over the batch:
+    -log(sum_pos exp(sim*scale) / sum_all exp(sim*scale)).
+    sims: (B, M) query x event cosine similarities. pos_mask: (B, M) bool, at
+    least one True per row (a query has up to 6 relevant events).
     """
     logits = sims * logit_scale
     log_prob = logits - torch.logsumexp(logits, dim=1, keepdim=True)
@@ -269,10 +193,9 @@ def multi_positive_info_nce(sims: torch.Tensor, pos_mask: torch.Tensor, logit_sc
 def quick_eval(model, processor, device, embed_events_fn, text_padding, events_by_match: dict,
                 queries: list[dict], num_frames: int, cache_key: str | None,
                 eval_chunk_size: int = 16) -> dict:
-    """eval_chunk_size bounds how many events go through one forward pass at a
-    time - unlike training, a match here can have 100+ events (vs. the
-    neg-pool-size cap on training steps), so embedding a whole match in one
-    shot can spike VRAM far past what training itself needs.
+    """Score queries on the given valid matches. Events are embedded in chunks
+    of eval_chunk_size, since a match can have 100+ events and one pass over
+    all of them can exceed VRAM.
     """
     model.eval()
     event_vecs = {}
@@ -308,76 +231,46 @@ def fmt_metrics(m: dict) -> str:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="clip4clip", choices=list(MODEL_NAMES),
-                         help="Which model to fine-tune: clip4clip/clip4clip-large/siglip use the same "
-                              "frame-mean-pool forward pass; xclip uses its native video tower instead.")
+                         help="Model to fine-tune. xclip uses its video tower; the others mean-pool "
+                              "per-frame image embeddings.")
     parser.add_argument("--window-radius", type=float, default=5,
-                         help="Event window half-width in seconds. Default +-5s: an ablation over frame "
-                              "count x window radius on clip4clip ViT-B/32 (reproduce with "
-                              "scripts/run_full_grid_ablation.py) found +-5s beats the dataset's native "
-                              "+-10s at every frame count tested - see README.md for the numbers. Not yet "
-                              "re-verified on SigLIP/X-CLIP/ViT-L-14.")
+                         help="Event window half-width in seconds. Default 5 (the dataset's native window "
+                              "is +-10s); see the window ablation in the paper.")
     parser.add_argument("--num-frames", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=8, help="Queries per training step.")
     parser.add_argument("--neg-pool-size", type=int, default=24,
-                         help="Max events (positives + negatives) embedded per step - bounds VRAM/time "
-                              "regardless of match size. Lower this for clip4clip-large on 8GB VRAM.")
+                         help="Max events (positives + negatives) embedded per step. Lower it for "
+                              "clip4clip-large on 8GB VRAM.")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lora-target", default="both", choices=["both", "text", "vision"],
-                         help="Which tower(s) LoRA adapts: 'both' (attention + projection heads in "
-                              "both encoders), 'text' (text tower only - assumes the visual "
-                              "representations are already good, only football-query phrasing needs "
-                              "adapting), or 'vision' (vision tower only - assumes query language is "
-                              "already understood, only broadcast-football visuals are the domain gap). "
-                              "Untested empirically which wins here - a natural first hyperparameter to sweep.")
+                         help="Tower(s) LoRA adapts: 'both' (attention + projection heads of both "
+                              "encoders), 'text' or 'vision' only.")
     parser.add_argument("--lora-r", type=int, default=16)  # paper setting
     parser.add_argument("--lora-alpha", type=int, default=32)  # paper setting
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--gradient-checkpointing", action="store_true",
-                         help="Trade compute for VRAM: recompute activations during backward instead of "
-                              "storing them. Same math, same result, just slower per step - turn this on "
-                              "when a model is OOM-ing at a batch/neg-pool-size that's otherwise reasonable "
-                              "(e.g. SigLIP's patch16 grid is ~4x more tokens/image than clip4clip's patch32, "
-                              "so it hits VRAM limits much sooner on an 8GB card).")
+                         help="Recompute activations in backward to save VRAM (slower, same result). "
+                              "Useful for SigLIP on 8GB cards (patch16 gives ~4x the tokens of patch32).")
     parser.add_argument("--max-steps", type=int, default=0, help="0 = run full --epochs over all matches.")
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--eval-every", type=int, default=200, help="Steps between quick valid-subset checks (0 = off).")
     parser.add_argument("--eval-matches", type=int, default=3, help="How many valid matches the quick check scores.")
     parser.add_argument("--eval-chunk-size", type=int, default=16,
-                         help="Max events embedded in one forward pass during eval - matches can have "
-                              "100+ events (vs. --neg-pool-size capping training steps), so this bounds "
-                              "eval's VRAM spike independently of training batch settings.")
+                         help="Max events per forward pass during eval (a match can have 100+ events).")
     parser.add_argument("--final-eval-matches", type=int, default=20,
-                         help="How many valid matches the full end-of-training evaluation scores "
-                              "(all 6 metrics: R@1/R@5/R@10/MRR/mAP/nDCG@10) - larger than --eval-matches "
-                              "since it only runs once, at the end.")
+                         help="How many valid matches the end-of-training evaluation scores.")
     parser.add_argument("--valid-seen-only", action="store_true",
-                         help="Restrict the validation checks used for model selection to queries whose "
-                              "template was seen in training, so the 5 categories excluded from training play "
-                              "no part in model selection. Off by default: the paper's runs validated on all valid queries "
-                              "of the first --final-eval-matches matches (see configs/README.md).")
-    parser.add_argument("--curriculum-difficulty", default=None,
-                         help="Path to a JSONL file from scripts/score_curriculum_difficulty.py (same "
-                              "--model). When set, queries are stratified per event-type label into 3 "
-                              "difficulty tiers (easy/medium/hard, by the pretrained model's per-query "
-                              "AP) and added cumulatively one tier per epoch - epoch 1 trains on the "
-                              "easiest tier only, epoch 2 adds medium, epoch 3+ trains on everything "
-                              "(same regime as a non-curriculum run from epoch 3 on). Off by default.")
+                         help="Validate only on queries whose template was seen in training. Off by "
+                              "default: the paper's runs used all valid queries (see configs/README.md).")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--resume-from", default=None, help="Adapter dir to continue training from.")
     parser.add_argument("--start-epoch", type=int, default=0,
-                         help="0-based epoch index to resume into - pairs with --resume-from after an "
-                              "interruption. Skips epochs before this one entirely (they're assumed baked "
-                              "into the --resume-from weights) and, with --curriculum-difficulty on, makes "
-                              "the curriculum stage/epoch-dir naming pick up at the right point instead of "
-                              "restarting at the easiest tier. E.g. if epoch1 finished and saved but epoch2 "
-                              "(medium tier) was interrupted before its own save, resume with "
-                              "--resume-from <out_dir>/epoch1 --start-epoch 1 - epoch2 reruns from scratch "
-                              "(no mid-epoch checkpoint exists to resume into more precisely) but at the "
-                              "correct curriculum stage, and epoch1's completed training isn't redone.")
+                         help="0-based epoch to resume at, with --resume-from. E.g. if epoch 2 was "
+                              "interrupted: --resume-from <out_dir>/epoch1 --start-epoch 1.")
     args = parser.parse_args()
 
     from peft import LoraConfig, PeftModel, get_peft_model
@@ -425,12 +318,10 @@ def main():
         model.print_trainable_parameters()
     if args.gradient_checkpointing:
         model.gradient_checkpointing_enable()
-        model.enable_input_require_grads()  # required with PEFT: base is frozen, so the
-        # checkpointed frozen layers need their input to require grad, or the backward
-        # pass stops dead at the first frozen layer and LoRA never sees a gradient.
+        model.enable_input_require_grads()  # frozen base + checkpointing: otherwise LoRA gets no gradient
         print("gradient checkpointing enabled")
     base_model = model.get_base_model()
-    base_model.logit_scale.requires_grad_(True)  # standard CLIP-family fine-tuning practice
+    base_model.logit_scale.requires_grad_(True)  # learn the temperature too
     model.train()
 
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -452,15 +343,9 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "train_config.json").write_text(json.dumps({**vars(args), "base_model_name": model_name}, indent=2))
 
-    curriculum_tiers = None
-    if args.curriculum_difficulty:
-        curriculum_tiers = build_curriculum_tiers(match_queries, args.curriculum_difficulty)
-        print(f"curriculum on: cumulative tier sizes (easy->hard) = {[len(t) for t in curriculum_tiers]}")
-
     steps_per_epoch = sum(max(1, -(-len(qs) // args.batch_size)) for qs in match_queries.values())
     total_steps = args.max_steps or steps_per_epoch * args.epochs
-    print(f"~{steps_per_epoch} steps/epoch (full data - an upper bound while curriculum tiers are "
-          f"still ramping up), {total_steps} planned total steps")
+    print(f"~{steps_per_epoch} steps/epoch, {total_steps} planned total steps")
 
     step = 0
     running_loss, running_n = 0.0, 0
@@ -469,26 +354,17 @@ def main():
     for epoch in range(args.start_epoch, args.epochs):
         if stop:
             break
-        if curriculum_tiers is not None:
-            stage = min(epoch, len(curriculum_tiers) - 1)
-            allowed = curriculum_tiers[stage]
-            print(f"epoch {epoch + 1}: curriculum stage {stage} ({len(allowed)} queries active)", flush=True)
-        else:
-            allowed = None
-
         order = match_ids[:]
         rng.shuffle(order)
         for match_id in order:
             match_events = events_by_match[match_id]
             qs = match_queries[match_id][:]
-            if allowed is not None:
-                qs = [q for q in qs if q["query_id"] in allowed]
             rng.shuffle(qs)
             for i in range(0, len(qs), args.batch_size):
                 batch_queries = qs[i:i + args.batch_size]
                 pool_ids, pool_events = sample_pool(match_events, batch_queries, args.neg_pool_size, rng)
                 if len(pool_events) < 2:
-                    continue  # need at least one negative to learn anything
+                    continue  # need at least one negative
 
                 event_feats = embed_events_fn(model, processor, device, match_id, pool_events,
                                                args.num_frames, frame_cache_key)

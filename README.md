@@ -2,10 +2,10 @@
 
 A benchmark for **match-level football moment retrieval**: given a natural-language
 query and a full football match, rank that match's annotated events by relevance
-to the query. Unlike clip-level moment retrieval, every query is resolved against
-an entire 90-plus-minute match, which is what makes ordinal queries ("the first
-corner") and event-anchored queries ("the foul before the second goal") answerable
-at all (their answer depends on events outside any single clip).
+to the query. Unlike clip-level moment retrieval, each query is resolved against
+a full 90-plus-minute match, so ordinal queries ("the first corner") and
+event-anchored queries ("the foul before the second goal") can depend on events
+outside any single clip.
 
 Built on top of [SoccerNet](https://www.soccer-net.org/)'s action-spotting
 annotations: 48,938 queries over 500 matches, spanning 18 query categories
@@ -13,10 +13,9 @@ annotations: 48,938 queries over 500 matches, spanning 18 query categories
 5 categories excluded from training (they appear only in validation and test) to
 measure generalization to unseen query structure.
 
-This repository releases the full benchmark (events + queries, no NDA or
-gating required: it's annotation metadata, not redistributed video), the
-pipeline that built it, and the training/evaluation/reranking code used in
-the paper.
+This repository releases the benchmark (events and queries; annotation
+metadata only, no video, no gating), the pipeline that built it, and the
+training, evaluation and reranking code used in the paper.
 
 ## Task
 
@@ -35,37 +34,35 @@ recovers $\mathcal{R}(q)$.
 | valid | 100 | 10,761 |
 | test  | 100 | 11,182 |
 
-`dataset/<split>/events.jsonl` — one event per line:
+`dataset/<split>/events.jsonl`, one event per line:
 ```json
 {"match_id": "...", "event_id": "e000", "half": 1, "t": 339, "label": "Shots off target",
  "team": "home", "player": null, "caption": null, "window": [329, 349], "visibility": "visible"}
 ```
 
-`dataset/<split>/queries.jsonl` — one query per line:
+`dataset/<split>/queries.jsonl`, one query per line:
 ```json
 {"query_id": "q000446", "match_id": "...", "text": "the yellow card Ander Herrera received",
  "template_id": "player_single", "relevant": ["e058"], "n_relevant": 1,
  "template_seen_in_train": true, "text_for_training": "Ander Herrera yellow card"}
 ```
-`relevant` is the exact set of `event_id`s that answer the query (use it as
-ground truth); `template_seen_in_train=false` marks the five categories excluded
+`relevant` is the set of `event_id`s that answer the query (the ground truth); `template_seen_in_train=false` marks the five categories excluded
 from training (`after_minute`, `every_event_before_minute`, `player_first`,
 `player_last`, `before_red_card`). They are present in validation (1,862 queries)
 and test (1,966 queries); see [`configs/README.md`](configs/README.md) for how
 validation was used for model selection. `text_for_training` is the (possibly paraphrased)
-query text actually used for training/eval; fall back to `text` if absent.
+query text used for training and eval; fall back to `text` if absent.
 
-See [`pipeline/README.md`](pipeline/README.md) for how this was built from
-raw SoccerNet annotations, if you want to reproduce or extend it.
+See [`pipeline/README.md`](pipeline/README.md) for how the dataset was built from
+raw SoccerNet annotations.
 
 ## Metrics
 
 Recall@1/5/10, MRR, mAP, nDCG@10, and per-query ROC-AUC, macro-averaged over
-queries. mAP is the headline metric (~45% of queries have more than one
-correct answer, and mAP is the only one of these that penalizes burying a
-second correct answer). `mAP(U)` restricts scoring to the five held-out
-categories (test queries whose template was excluded from training), to report
-generalization separately.
+queries. mAP is the headline metric: ~45% of queries have more than one
+correct answer, and only mAP penalizes ranking a second correct answer low.
+`mAP(U)` scores only the five held-out categories (test queries whose template
+was excluded from training).
 
 ## Main results
 
@@ -116,18 +113,18 @@ pip install -r requirements.txt
 
 Predictions are JSON Lines: `{"query_id": ..., "ranked_event_ids": [...]}`,
 one line per query, `ranked_event_ids` sorted most-relevant-first over that
-query's match candidates. The script checks its input and stops with an error if
-a query is predicted twice or is not in the split, if a ranking repeats an
-event, contains an event from outside the match, or leaves out any of the match's
-candidates, or if any query of the split has no prediction.
+query's match candidates. The script stops with an error if a query is
+predicted twice or is not in the split, if a ranking repeats an event, includes
+an event from another match or omits a candidate, or if a query of the split has
+no prediction.
 
 ```bash
 python eval/evaluate_predictions.py --predictions your_predictions.jsonl --split test
 # mAP(U): add --unseen-only-templates
 ```
 `eval/example/` holds predictions for only 25 queries, so it needs `--allow-missing`.
-With that flag, every query without a prediction gets the worst possible ranking.
-Those queries still count in the average; they are never dropped:
+With that flag, queries without a prediction get the worst possible ranking and
+still count in the average:
 ```bash
 python eval/evaluate_predictions.py --predictions eval/example/predictions_example.jsonl --split test --allow-missing
 ```
@@ -173,5 +170,5 @@ format `eval/evaluate_predictions.py` expects, for independent scoring.
 Code is released under the [MIT License](LICENSE). The benchmark (events and
 queries) is derived from SoccerNet's Labels-v2 and SoccerNet-Caption
 annotations; usage of the underlying match video remains subject to
-[SoccerNet's own terms](https://www.soccer-net.org/) — this repository does
+[SoccerNet's own terms](https://www.soccer-net.org/); this repository does
 not redistribute video.
