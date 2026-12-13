@@ -1,0 +1,10 @@
+# Exact versions of the environment used to train and evaluate the paper's models
+# (Python 3.13, CUDA 12.6, one RTX 2060 Super 8 GB). requirements.txt stays unpinned for convenience.
+torch==2.14.0
+transformers==5.17.0
+peft==0.21.0
+tokenizers==0.23.2
+safetensors==0.8.0
+numpy==2.5.1
+Pillow==12.3.0
+opencv-python-headless==5.0.0.93

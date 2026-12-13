@@ -141,6 +141,8 @@ def evaluate_queries(queries: list[dict], rank_fn, ks=(1, 5, 10)) -> dict:
         if not relevant:
             continue
         ranked = rank_fn(q)
+        if len(set(ranked)) != len(ranked):  # a repeated relevant id would push AP/nDCG above 1
+            raise ValueError(f"ranking for {q.get('query_id')} repeats an event_id")
         for k in ks:
             totals[f"recall@{k}"] += recall_at_k(ranked, relevant, k)
             totals[f"ndcg@{k}"] += ndcg_at_k(ranked, relevant, k)
