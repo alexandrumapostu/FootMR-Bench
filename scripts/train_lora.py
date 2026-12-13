@@ -317,7 +317,7 @@ def main():
                               "+-10s at every frame count tested - see README.md for the numbers. Not yet "
                               "re-verified on SigLIP/X-CLIP/ViT-L-14.")
     parser.add_argument("--num-frames", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=8, help="Queries per training step.")
     parser.add_argument("--neg-pool-size", type=int, default=24,
                          help="Max events (positives + negatives) embedded per step - bounds VRAM/time "
@@ -330,8 +330,8 @@ def main():
                               "adapting), or 'vision' (vision tower only - assumes query language is "
                               "already understood, only broadcast-football visuals are the domain gap). "
                               "Untested empirically which wins here - a natural first hyperparameter to sweep.")
-    parser.add_argument("--lora-r", type=int, default=8)
-    parser.add_argument("--lora-alpha", type=int, default=16)
+    parser.add_argument("--lora-r", type=int, default=16)  # paper setting
+    parser.add_argument("--lora-alpha", type=int, default=32)  # paper setting
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--gradient-checkpointing", action="store_true",
@@ -352,6 +352,11 @@ def main():
                          help="How many valid matches the full end-of-training evaluation scores "
                               "(all 6 metrics: R@1/R@5/R@10/MRR/mAP/nDCG@10) - larger than --eval-matches "
                               "since it only runs once, at the end.")
+    parser.add_argument("--valid-seen-only", action="store_true",
+                         help="Restrict the validation checks used for model selection to queries whose "
+                              "template was seen in training, so the 5 categories excluded from training play "
+                              "no part in model selection. Off by default: the paper's runs validated on all valid queries "
+                              "of the first --final-eval-matches matches (see configs/README.md).")
     parser.add_argument("--curriculum-difficulty", default=None,
                          help="Path to a JSONL file from scripts/score_curriculum_difficulty.py (same "
                               "--model). When set, queries are stratified per event-type label into 3 "
@@ -434,6 +439,8 @@ def main():
     frame_cache_key = f"r{args.window_radius}_nf{args.num_frames}"
 
     valid_events, valid_queries = load_split("valid")
+    if args.valid_seen_only:
+        valid_queries = [q for q in valid_queries if q.get("template_seen_in_train")]
     valid_events_by_match = group_events_by_match(valid_events)
     if args.window_radius != 10:
         valid_events_by_match = {m: events_with_radius(evs, args.window_radius) for m, evs in valid_events_by_match.items()}

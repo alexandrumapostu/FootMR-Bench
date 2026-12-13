@@ -10,8 +10,8 @@ at all (their answer depends on events outside any single clip).
 Built on top of [SoccerNet](https://www.soccer-net.org/)'s action-spotting
 annotations: 48,938 queries over 500 matches, spanning 18 query categories
 (single-event, multi-answer, ordinal, event-anchored, player/team-scoped), with
-5 categories held out of training entirely to measure generalization to unseen
-query structure.
+5 categories excluded from training (they appear only in validation and test) to
+measure generalization to unseen query structure.
 
 This repository releases the full benchmark (events + queries, no NDA or
 gating required: it's annotation metadata, not redistributed video), the
@@ -48,8 +48,11 @@ recovers $\mathcal{R}(q)$.
  "template_seen_in_train": true, "text_for_training": "Ander Herrera yellow card"}
 ```
 `relevant` is the exact set of `event_id`s that answer the query (use it as
-ground truth); `template_seen_in_train=false` marks the five held-out
-generalization categories. `text_for_training` is the (possibly paraphrased)
+ground truth); `template_seen_in_train=false` marks the five categories excluded
+from training (`after_minute`, `every_event_before_minute`, `player_first`,
+`player_last`, `before_red_card`). They are present in validation (1,862 queries)
+and test (1,966 queries); see [`configs/README.md`](configs/README.md) for how
+validation was used for model selection. `text_for_training` is the (possibly paraphrased)
 query text actually used for training/eval; fall back to `text` if absent.
 
 See [`pipeline/README.md`](pipeline/README.md) for how this was built from
@@ -61,7 +64,8 @@ Recall@1/5/10, MRR, mAP, nDCG@10, and per-query ROC-AUC, macro-averaged over
 queries. mAP is the headline metric (~45% of queries have more than one
 correct answer, and mAP is the only one of these that penalizes burying a
 second correct answer). `mAP(U)` restricts scoring to the five held-out
-categories, to report generalization separately.
+categories (test queries whose template was excluded from training), to report
+generalization separately.
 
 ## Main results
 
@@ -94,6 +98,7 @@ footmr-bench/
 ├── pipeline/            construction pipeline (raw SoccerNet -> dataset/)
 ├── src/                 shared library: data loading, metrics, rankers, reranker
 ├── scripts/              training and full-pipeline evaluation entry points
+├── configs/              exact configs, versions and protocol of the paper's runs
 └── eval/                 standalone, model-agnostic scoring (no GPU required)
 ```
 
@@ -111,29 +116,45 @@ pip install -r requirements.txt
 
 Predictions are JSON Lines: `{"query_id": ..., "ranked_event_ids": [...]}`,
 one line per query, `ranked_event_ids` sorted most-relevant-first over that
-query's match candidates. See `eval/example/` for a worked example.
+query's match candidates. The script checks its input and stops with an error if
+a query is predicted twice or is not in the split, if a ranking repeats an
+event, contains an event from outside the match, or leaves out any of the match's
+candidates, or if any query of the split has no prediction.
 
 ```bash
 python eval/evaluate_predictions.py --predictions your_predictions.jsonl --split test
+# mAP(U): add --unseen-only-templates
+```
+`eval/example/` holds predictions for only 25 queries, so it needs `--allow-missing`.
+With that flag, every query without a prediction gets the worst possible ranking.
+Those queries still count in the average; they are never dropped:
+```bash
+python eval/evaluate_predictions.py --predictions eval/example/predictions_example.jsonl --split test --allow-missing
 ```
 
 ### Fine-tune a backbone with LoRA
 
+The exact configuration, selected epoch and library versions of every run in the
+paper are in [`configs/`](configs/README.md).
+
 ```bash
 python scripts/train_lora.py --model siglip --epochs 5 --window-radius 5 --num-frames 8 \
-    --lora-r 16 --lora-alpha 32 --lora-dropout 0.05 --lr 1e-4 \
-    --output-dir cache/lora/siglip-r16
+    --lora-r 16 --lora-alpha 32 --lora-dropout 0.05 --lr 1e-4 --seed 0 \
+    --gradient-checkpointing --output-dir cache/lora/siglip-r16
 ```
 `--model` accepts `clip4clip`, `clip4clip-large`, `xclip`, `siglip`, `metaclip`.
 
 ### Run zero-shot / fine-tuned / reranked evaluation end-to-end
 
 ```bash
-python scripts/run_video_baselines.py --split test --model siglip \
+python scripts/run_video_baselines.py --split test --model siglip --limit-matches 0 \
+    --window-radius 5 --num-frames 8 \
     --lora-adapter cache/lora/siglip-r16/epoch5 --lora-family siglip \
     --ordinal-rerank-softmax --save-predictions-dir predictions/
 ```
-This reproduces the numbers in the table above and writes predictions in the
+`--limit-matches 0` (all matches) and `--window-radius 5` are required to
+reproduce the paper: the script defaults (5 matches, ±10 s) are for quick
+iteration. This reproduces the numbers in the table above and writes predictions in the
 format `eval/evaluate_predictions.py` expects, for independent scoring.
 
 ## Citation
